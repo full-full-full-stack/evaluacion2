@@ -1,0 +1,1870 @@
+﻿
+================ \src\app.js ================
+const path = require("path");
+const fs = require("fs");
+const express = require("express");
+const cors = require("cors");
+const morgan = require("morgan");
+const swaggerUi = require("swagger-ui-express");
+
+const { pool } = require("./db");
+
+const authRoutes = require("./routes/auth");
+const userRoutes = require("./routes/users");
+const clientRoutes = require("./routes/clients");
+const contractRoutes = require("./routes/contracts");
+const auditRoutes = require("./routes/audit");
+const empresasRoutes = require("./routes/empresas");
+const rolesRoutes = require("./routes/roles");
+const empresaUsuariosRoutes = require("./routes/empresa_usuarios");
+const metricasRoutes = require("./routes/metricas");
+
+const app = express();
+
+app.use(cors());
+app.use(express.json());
+app.use(morgan("dev"));
+
+const uploadsDir = path.join(__dirname, "..", "uploads", "contracts");
+fs.mkdirSync(uploadsDir, { recursive: true });
+
+app.use("/autenticacion", authRoutes);
+app.use("/usuarios", userRoutes);
+app.use("/clientes", clientRoutes);
+app.use("/contratos", contractRoutes);
+app.use("/auditoria", auditRoutes);
+app.use("/empresas", empresasRoutes);
+app.use("/roles", rolesRoutes);
+app.use("/empresa-usuarios", empresaUsuariosRoutes);
+app.use("/metricas", metricasRoutes);
+
+const openapi = require("./openapi.json");
+app.use("/docs", swaggerUi.serve, swaggerUi.setup(openapi));
+app.get("/openapi.json", (req, res) => {
+  res.json(openapi);
+});
+
+app.use("/files/contracts", express.static(uploadsDir));
+
+app.get("/", (req, res) => {
+  res.json({ name: "Atlas", status: "ok" });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Atlas API escuchando en puerto ${PORT}`);
+});
+
+================ \src\db.js ================
+const { Pool } = require("pg");
+require("dotenv").config();
+
+const connectionString =
+  process.env.DATABASE_URL ||
+  "postgres://postgres:alone15@localhost:5432/atlas";
+
+const pool = new Pool({ connectionString });
+
+module.exports = { pool };
+
+================ \src\routes\audit.js ================
+const express = require("express");
+const { pool } = require("../db");
+const jwt = require("jsonwebtoken");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Registrar log manualmente
+router.post("/", async (req, res) => {
+  const { accion, detalles } = req.body;
+  try {
+    const authUser = getUserFromAuthHeader(req);
+    const actionText = detalles ? `${accion}: ${detalles}` : accion;
+    const result = await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2) RETURNING *",
+      [authUser?.nombreUsuario || null, actionText]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al registrar log", glosa: err.message || err.toString() });
+  }
+});
+
+// Listar logs
+router.get("/", async (req, res) => {
+  try {
+    const result = await pool.query("SELECT * FROM auditoria ORDER BY id DESC");
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al listar logs", glosa: err.message || err.toString() });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\auth.js ================
+const express = require("express");
+const jwt = require("jsonwebtoken");
+const { pool } = require("../db");
+
+const router = express.Router();
+
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+// FunciÃ³n helper para simular latencia
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Login simple: usuario + contraseÃ±a en texto plano
+router.post("/login", async (req, res) => {
+  const { nombre_usuario, password } = req.body;
+  try {
+    // Simular latencia de 4 segundos
+    await delay(4000);
+    const result = await pool.query(
+      "SELECT id, nombre_usuario, contrasena_hash FROM usuarios WHERE nombre_usuario = $1",
+      [nombre_usuario]
+    );
+    if (result.rows.length === 0) {
+      return res.status(401).json({ error: "Credenciales invÃ¡lidas" });
+    }
+    const user = result.rows[0];
+    if (user.contrasena_hash !== password) {
+      return res.status(401).json({ error: "Credenciales invÃ¡lidas" });
+    }
+
+    // Obtener el empresa_usuario id y empresa_id mÃ¡s reciente para este usuario
+    const empresaUsuarioResult = await pool.query(
+      "SELECT id, empresa_id FROM empresa_usuarios WHERE usuario_id = $1 ORDER BY id DESC LIMIT 1",
+      [user.id]
+    );
+    const empresaUsuarioId = empresaUsuarioResult.rows.length > 0 
+      ? empresaUsuarioResult.rows[0].id 
+      : null;
+    const empresaId = empresaUsuarioResult.rows.length > 0 
+      ? empresaUsuarioResult.rows[0].empresa_id 
+      : null;
+
+    const token = jwt.sign(
+      { 
+        usuarioId: user.id, 
+        nombreUsuario: user.nombre_usuario,
+        empresaUsuarioId: empresaUsuarioId,
+        empresaId: empresaId
+      },
+      JWT_SECRET,
+      { expiresIn: "2h" }
+    );
+
+    // Registrar en auditorÃ­a
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [user.nombre_usuario, "LOGIN: usuario iniciÃ³ sesiÃ³n"]
+    );
+
+    res.json({ token });
+  } catch (err) {
+    console.error(err);
+    res
+      .status(500)
+      .json({ error: "Error en login", glosa: err.message || err.toString() });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\clients.js ================
+const express = require("express");
+const { pool } = require("../db");
+const jwt = require("jsonwebtoken");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+// FunciÃ³n helper para simular latencia
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Crear cliente (empresa)
+router.post("/", async (req, res) => {
+  const {
+    nombre,
+    correo,
+    telefono,
+    direccion,
+    es_empresa = false,
+    nombre_banco = null,
+    numero_cuenta = null,
+    titular_cuenta = null,
+    // InformaciÃ³n del cliente
+    rut = null,
+    nombre_fantasia = null,
+    giro_actividad_economica = null,
+    // InformaciÃ³n del representante
+    nombre_representante = null,
+    cargo_representante = null,
+    correo_representante = null,
+    telefono_representante = null,
+    relacion_representante = null,
+    // InformaciÃ³n de contacto
+    direccion_calle = null,
+    direccion_numero = null,
+    direccion_ciudad = null,
+    direccion_region = null,
+    sitio_web = null,
+    telefono_corporativo = null,
+    // InformaciÃ³n financiera
+    metodo_pago = null,
+    dia_pago = null,
+    moneda = null,
+  } = req.body;
+
+  try {
+    // Obtener empresa_id del token
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar que exista el token y el empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+
+    const result = await pool.query(
+      `INSERT INTO clientes (
+        nombre, correo, telefono, direccion, es_empresa, nombre_banco, numero_cuenta, titular_cuenta,
+        rut, nombre_fantasia, giro_actividad_economica,
+        nombre_representante, cargo_representante, correo_representante, telefono_representante, relacion_representante,
+        direccion_calle, direccion_numero, direccion_ciudad, direccion_region, sitio_web, telefono_corporativo,
+        metodo_pago, dia_pago, moneda,
+        empresa_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING *`,
+      [
+        nombre,
+        correo,
+        telefono,
+        direccion,
+        es_empresa,
+        nombre_banco,
+        numero_cuenta,
+        titular_cuenta,
+        rut,
+        nombre_fantasia,
+        giro_actividad_economica,
+        nombre_representante,
+        cargo_representante,
+        correo_representante,
+        telefono_representante,
+        relacion_representante,
+        direccion_calle,
+        direccion_numero,
+        direccion_ciudad,
+        direccion_region,
+        sitio_web,
+        telefono_corporativo,
+        metodo_pago,
+        dia_pago,
+        moneda,
+        empresaId,
+      ]
+    );
+
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CLIENTES_CREAR: creÃ³ cliente ${nombre}`,
+      ]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al crear cliente",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Listar clientes filtrados por empresa del token
+router.get("/", async (req, res) => {
+  try {
+    // Simular latencia de 4 segundos
+    await delay(4000);
+    const authUser = getUserFromAuthHeader(req);
+
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    console.log("authUser", authUser.empresaId);
+
+    // Filtrar clientes por empresa_id del token
+    const result = await pool.query(
+      "SELECT * FROM clientes WHERE empresa_id = $1 ORDER BY id DESC",
+      [authUser.empresaId]
+    );
+
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al listar clientes",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Buscar cliente por nombre (contiene) filtrado por empresa del token
+router.get("/search", async (req, res) => {
+  const { name } = req.query;
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const result = await pool.query(
+      "SELECT * FROM clientes WHERE nombre ILIKE $1 AND empresa_id = $2 ORDER BY nombre ASC",
+      [`%${name || ""}%`, authUser.empresaId]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error en bÃºsqueda",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Obtener cliente por id (validando que pertenezca a la empresa del token)
+router.get("/:id", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const result = await pool.query(
+      "SELECT * FROM clientes WHERE id=$1 AND empresa_id = $2",
+      [req.params.id, authUser.empresaId]
+    );
+
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener cliente",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Editar cliente (validando que pertenezca a la empresa del token)
+router.put("/:id", async (req, res) => {
+  const {
+    nombre,
+    correo,
+    telefono,
+    direccion,
+    es_empresa = false,
+    nombre_banco = null,
+    numero_cuenta = null,
+    titular_cuenta = null,
+    // InformaciÃ³n del cliente
+    rut = null,
+    nombre_fantasia = null,
+    giro_actividad_economica = null,
+    // InformaciÃ³n del representante
+    nombre_representante = null,
+    cargo_representante = null,
+    correo_representante = null,
+    telefono_representante = null,
+    relacion_representante = null,
+    // InformaciÃ³n de contacto
+    direccion_calle = null,
+    direccion_numero = null,
+    direccion_ciudad = null,
+    direccion_region = null,
+    sitio_web = null,
+    telefono_corporativo = null,
+    // InformaciÃ³n financiera
+    metodo_pago = null,
+    dia_pago = null,
+    moneda = null,
+  } = req.body;
+
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    // Actualizar cliente validando que pertenezca a la empresa del token
+    // El empresa_id se mantiene del token, no se puede cambiar desde el body
+    const result = await pool.query(
+      `UPDATE clientes SET 
+        nombre=$1, correo=$2, telefono=$3, direccion=$4, es_empresa=$5, nombre_banco=$6, numero_cuenta=$7, titular_cuenta=$8,
+        rut=$9, nombre_fantasia=$10, giro_actividad_economica=$11,
+        nombre_representante=$12, cargo_representante=$13, correo_representante=$14, telefono_representante=$15, relacion_representante=$16,
+        direccion_calle=$17, direccion_numero=$18, direccion_ciudad=$19, direccion_region=$20, sitio_web=$21, telefono_corporativo=$22,
+        metodo_pago=$23, dia_pago=$24, moneda=$25
+      WHERE id=$26 AND empresa_id = $27 RETURNING *`,
+      [
+        nombre,
+        correo,
+        telefono,
+        direccion,
+        es_empresa,
+        nombre_banco,
+        numero_cuenta,
+        titular_cuenta,
+        rut,
+        nombre_fantasia,
+        giro_actividad_economica,
+        nombre_representante,
+        cargo_representante,
+        correo_representante,
+        telefono_representante,
+        relacion_representante,
+        direccion_calle,
+        direccion_numero,
+        direccion_ciudad,
+        direccion_region,
+        sitio_web,
+        telefono_corporativo,
+        metodo_pago,
+        dia_pago,
+        moneda,
+        req.params.id,
+        authUser.empresaId,
+      ]
+    );
+
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CLIENTES_ACTUALIZAR: actualizÃ³ cliente ID ${req.params.id}`,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al actualizar cliente",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Eliminar cliente (validando que pertenezca a la empresa del token)
+router.delete("/:id", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    // Eliminar cliente validando que pertenezca a la empresa del token
+    const result = await pool.query(
+      "DELETE FROM clientes WHERE id=$1 AND empresa_id = $2 RETURNING *",
+      [req.params.id, authUser.empresaId]
+    );
+
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CLIENTES_ELIMINAR: eliminÃ³ cliente ID ${req.params.id}`,
+      ]
+    );
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al eliminar cliente",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\contracts.js ================
+const path = require("path");
+const fs = require("fs");
+const express = require("express");
+const multer = require("multer");
+const jwt = require("jsonwebtoken");
+const { pool } = require("../db");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+// FunciÃ³n helper para simular latencia
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+const storage = multer.memoryStorage();
+const upload = multer({ storage });
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Crear contrato con archivo PDF (guardado en DB como bytea)
+router.post("/", upload.single("file"), async (req, res) => {
+  const {
+    cliente_id,
+    titulo,
+    descripcion = null,
+    fecha_inicio,
+    fecha_fin,
+  } = req.body;
+  try {
+    const clientIdNum = Number(cliente_id);
+    const contractInsert = await pool.query(
+      "INSERT INTO contratos (cliente_id, titulo, descripcion, fecha_inicio, fecha_fin) VALUES ($1, $2, $3, $4, $5) RETURNING *",
+      [clientIdNum, titulo, descripcion, fecha_inicio, fecha_fin]
+    );
+
+    if (req.file && req.file.buffer) {
+      await pool.query(
+        "INSERT INTO documentos_contrato (contract_id, document) VALUES ($1, $2)",
+        [contractInsert.rows[0].id, req.file.buffer]
+      );
+    }
+
+    const result = contractInsert;
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CONTRATOS_CREAR: creÃ³ contrato ${titulo} para cliente ${cliente_id}`,
+      ]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al crear contrato",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Listar contratos
+router.get("/", async (req, res) => {
+  try {
+    // Simular latencia de 4 segundos
+    await delay(4000);
+    const authUser = getUserFromAuthHeader(req);
+
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+    const empresaId = authUser.empresaId;
+    const result = await pool.query(
+      `
+      SELECT 
+        c.id, 
+        c.titulo, 
+        c.descripcion, 
+        c.fecha_inicio, 
+        c.fecha_fin, 
+        c.created_at,
+        cl.nombre AS cliente_nombre
+      FROM contratos c
+      INNER JOIN clientes cl ON cl.id = c.cliente_id
+      WHERE cl.empresa_id = $1
+      ORDER BY c.id DESC
+    `,
+      [empresaId]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al listar contratos",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Servicio 1: Contratos por estado (por_vencer y vencido)
+router.get("/estados", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+    const hoy = new Date();
+    const hoyFormateado = hoy.toISOString().split("T")[0]; // YYYY-MM-DD
+    const fecha30Dias = new Date(hoy);
+    fecha30Dias.setDate(fecha30Dias.getDate() + 30);
+    const fecha30DiasFormateada = fecha30Dias.toISOString().split("T")[0];
+
+    // Contratos por vencer (fecha_fin entre hoy y 30 dÃ­as)
+    const porVencer = await pool.query(
+      `SELECT c.id, c.cliente_id, c.titulo, c.descripcion, c.fecha_inicio, c.fecha_fin, c.created_at
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3
+       ORDER BY c.fecha_fin ASC
+       LIMIT 3`,
+      [empresaId, hoyFormateado, fecha30DiasFormateada]
+    );
+
+    // Contratos vencidos (fecha_fin ya pasÃ³)
+    const vencidos = await pool.query(
+      `SELECT c.id, c.cliente_id, c.titulo, c.descripcion, c.fecha_inicio, c.fecha_fin, c.created_at
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin < $2
+       ORDER BY c.fecha_fin DESC
+       LIMIT 3`,
+      [empresaId, hoyFormateado]
+    );
+
+    // Agregar estado a cada contrato
+    const porVencerConEstado = porVencer.rows.map((contrato) => ({
+      ...contrato,
+      estado: "por_vencer",
+    }));
+
+    const vencidosConEstado = vencidos.rows.map((contrato) => ({
+      ...contrato,
+      estado: "vencido",
+    }));
+
+    res.json([...porVencerConEstado, ...vencidosConEstado]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener contratos por estado",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Servicio 2: Dashboard con estadÃ­sticas de la empresa
+router.get("/dashboard", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+    const hoy = new Date();
+    const hoyFormateado = hoy.toISOString().split("T")[0];
+
+    // Fechas para los prÃ³ximos 7, 15 y 30 dÃ­as
+    const fecha7Dias = new Date(hoy);
+    fecha7Dias.setDate(fecha7Dias.getDate() + 7);
+    const fecha7DiasFormateada = fecha7Dias.toISOString().split("T")[0];
+
+    const fecha15Dias = new Date(hoy);
+    fecha15Dias.setDate(fecha15Dias.getDate() + 15);
+    const fecha15DiasFormateada = fecha15Dias.toISOString().split("T")[0];
+
+    const fecha30Dias = new Date(hoy);
+    fecha30Dias.setDate(fecha30Dias.getDate() + 30);
+    const fecha30DiasFormateada = fecha30Dias.toISOString().split("T")[0];
+
+    // Total de usuarios de la empresa
+    const totalUsuariosResult = await pool.query(
+      "SELECT COUNT(*) as total FROM empresa_usuarios WHERE empresa_id = $1",
+      [empresaId]
+    );
+    const totalUsuarios = parseInt(totalUsuariosResult.rows[0].total);
+
+    // Total de clientes asociados a la empresa
+    const totalClientesResult = await pool.query(
+      "SELECT COUNT(*) as total FROM clientes WHERE empresa_id = $1",
+      [empresaId]
+    );
+    const totalClientes = parseInt(totalClientesResult.rows[0].total);
+
+    // Total de contratos que vencen en los prÃ³ximos 7 dÃ­as
+    const contratos7DiasResult = await pool.query(
+      `SELECT COUNT(*) as total 
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3`,
+      [empresaId, hoyFormateado, fecha7DiasFormateada]
+    );
+    const contratos7Dias = parseInt(contratos7DiasResult.rows[0].total);
+
+    // Total de contratos que vencen en los prÃ³ximos 15 dÃ­as
+    const contratos15DiasResult = await pool.query(
+      `SELECT COUNT(*) as total 
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3`,
+      [empresaId, hoyFormateado, fecha15DiasFormateada]
+    );
+    const contratos15Dias = parseInt(contratos15DiasResult.rows[0].total);
+
+    // Total de contratos que vencen en los prÃ³ximos 30 dÃ­as
+    const contratos30DiasResult = await pool.query(
+      `SELECT COUNT(*) as total 
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3`,
+      [empresaId, hoyFormateado, fecha30DiasFormateada]
+    );
+    const contratos30Dias = parseInt(contratos30DiasResult.rows[0].total);
+
+    res.json({
+      totalUsuarios,
+      totalClientes,
+      contratosVencen7Dias: contratos7Dias,
+      contratosVencen15Dias: contratos15Dias,
+      contratosVencen30Dias: contratos30Dias,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener estadÃ­sticas",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Obtener contrato por id
+router.get("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT id, cliente_id, titulo, descripcion, fecha_inicio, fecha_fin, created_at FROM contratos WHERE id=$1",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener contrato",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Actualizar contrato
+router.put("/:id", upload.single("file"), async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+    const contratoId = req.params.id;
+
+    // Verificar que el contrato pertenezca a la empresa del token
+    const contratoExistente = await pool.query(
+      `SELECT c.id, c.cliente_id, c.titulo
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE c.id = $1 AND cl.empresa_id = $2`,
+      [contratoId, empresaId]
+    );
+
+    if (contratoExistente.rows.length === 0) {
+      return res.status(404).json({
+        error: "No encontrado",
+        glosa: "Contrato no encontrado o no pertenece a tu empresa",
+      });
+    }
+
+    const { cliente_id, titulo, descripcion, fecha_inicio, fecha_fin } =
+      req.body;
+
+    // Construir la consulta dinÃ¡micamente solo con los campos que se envÃ­an
+    const updates = [];
+    const values = [];
+    let paramIndex = 1;
+
+    if (cliente_id !== undefined) {
+      updates.push(`cliente_id = $${paramIndex}`);
+      values.push(Number(cliente_id));
+      paramIndex++;
+    }
+
+    if (titulo !== undefined) {
+      updates.push(`titulo = $${paramIndex}`);
+      values.push(titulo);
+      paramIndex++;
+    }
+
+    if (descripcion !== undefined) {
+      updates.push(`descripcion = $${paramIndex}`);
+      values.push(descripcion);
+      paramIndex++;
+    }
+
+    if (fecha_inicio !== undefined) {
+      updates.push(`fecha_inicio = $${paramIndex}`);
+      values.push(fecha_inicio);
+      paramIndex++;
+    }
+
+    if (fecha_fin !== undefined) {
+      updates.push(`fecha_fin = $${paramIndex}`);
+      values.push(fecha_fin);
+      paramIndex++;
+    }
+
+    // Si no hay campos para actualizar, retornar el contrato actual
+    if (updates.length === 0) {
+      const contratoActual = await pool.query(
+        "SELECT * FROM contratos WHERE id = $1",
+        [contratoId]
+      );
+      return res.json(contratoActual.rows[0]);
+    }
+
+    // Agregar el ID del contrato al final
+    values.push(contratoId);
+    const result = await pool.query(
+      `UPDATE contratos 
+       SET ${updates.join(", ")}
+       WHERE id = $${paramIndex}
+       RETURNING *`,
+      values
+    );
+
+    // Si se envÃ­a un nuevo archivo, actualizarlo
+    if (req.file && req.file.buffer) {
+      // Insertar nuevo documento (manteniendo el historial)
+      await pool.query(
+        "INSERT INTO documentos_contrato (contract_id, document) VALUES ($1, $2)",
+        [contratoId, req.file.buffer]
+      );
+    }
+
+    // Registrar en auditorÃ­a
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CONTRATOS_ACTUALIZAR: actualizÃ³ contrato ID ${contratoId} - ${
+          titulo || contratoExistente.rows[0].titulo
+        }`,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al actualizar contrato",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Descargar/visualizar el Ãºltimo documento asociado al contrato
+router.get("/:id/file", async (req, res) => {
+  try {
+    const doc = await pool.query(
+      "SELECT document FROM documentos_contrato WHERE contract_id=$1 ORDER BY id DESC LIMIT 1",
+      [req.params.id]
+    );
+    if (doc.rows.length === 0)
+      return res.status(404).json({ error: "Documento no encontrado" });
+    const buffer = doc.rows[0].document;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", 'inline; filename="contrato.pdf"');
+    res.send(buffer);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener archivo",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Eliminar contrato y su archivo
+router.delete("/:id", async (req, res) => {
+  try {
+    await pool.query("DELETE FROM documentos_contrato WHERE contract_id=$1", [
+      req.params.id,
+    ]);
+    const result = await pool.query(
+      "DELETE FROM contratos WHERE id=$1 RETURNING *",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `CONTRATOS_ELIMINAR: eliminÃ³ contrato ID ${req.params.id}`,
+      ]
+    );
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al eliminar contrato",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\empresas.js ================
+const express = require("express");
+const { pool } = require("../db");
+const jwt = require("jsonwebtoken");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Crear empresa (con usuario y relaciÃ³n)
+router.post("/", async (req, res) => {
+  // Verificar si viene el formato nuevo con usuario y empresa
+  if (req.body.usuario && req.body.empresa) {
+    const { usuario, empresa } = req.body;
+    const { nombre_usuario, contrasena_hash, correo: correoUsuario } = usuario;
+    const { nombre, direccion = null, telefono = null, correo } = empresa;
+
+    try {
+      // 1. Crear usuario
+      const usuarioResult = await pool.query(
+        "INSERT INTO usuarios (nombre_usuario, contrasena_hash, correo) VALUES ($1, $2, $3) RETURNING id, nombre_usuario, correo, created_at",
+        [nombre_usuario, contrasena_hash, correoUsuario]
+      );
+      const usuarioId = usuarioResult.rows[0].id;
+
+      // 2. Crear empresa
+      const empresaResult = await pool.query(
+        "INSERT INTO empresas (nombre, direccion, telefono, correo) VALUES ($1, $2, $3, $4) RETURNING *",
+        [nombre, direccion, telefono, correo]
+      );
+      const empresaId = empresaResult.rows[0].id;
+
+      // 3. Crear relaciÃ³n empresa-usuario con rol administrador (ID 1)
+      await pool.query(
+        "INSERT INTO empresa_usuarios (empresa_id, usuario_id, rol_id) VALUES ($1, $2, $3) RETURNING *",
+        [empresaId, usuarioId, 1]
+      );
+
+      res.status(201).json({
+        usuario: usuarioResult.rows[0],
+        empresa: empresaResult.rows[0],
+      });
+    } catch (err) {
+      console.error(err);
+      res
+        .status(500)
+        .json({
+          error: "Error al crear empresa con usuario",
+          glosa: err.message || err.toString(),
+        });
+    }
+  } else {
+    // Formato anterior: solo crear empresa
+    const { nombre, direccion = null, telefono = null, correo } = req.body;
+    try {
+      const result = await pool.query(
+        "INSERT INTO empresas (nombre, direccion, telefono, correo) VALUES ($1, $2, $3, $4) RETURNING *",
+        [nombre, direccion, telefono, correo]
+      );
+
+      const authUser = getUserFromAuthHeader(req);
+      await pool.query(
+        "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+        [
+          authUser?.nombreUsuario || null,
+          `EMPRESAS_CREAR: creÃ³ empresa ${nombre}`,
+        ]
+      );
+
+      res.status(201).json(result.rows[0]);
+    } catch (err) {
+      console.error(err);
+      res
+        .status(500)
+        .json({
+          error: "Error al crear empresa",
+          glosa: err.message || err.toString(),
+        });
+    }
+  }
+});
+
+// Listar empresas
+router.get("/", async (req, res) => {
+  try {
+    const result = await pool.query("SELECT * FROM empresas ORDER BY id DESC");
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res
+      .status(500)
+      .json({
+        error: "Error al listar empresas",
+        glosa: err.message || err.toString(),
+      });
+  }
+});
+
+// Obtener empresa por id
+router.get("/:id", async (req, res) => {
+  try {
+    const result = await pool.query("SELECT * FROM empresas WHERE id=$1", [
+      req.params.id,
+    ]);
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res
+      .status(500)
+      .json({
+        error: "Error al obtener empresa",
+        glosa: err.message || err.toString(),
+      });
+  }
+});
+
+// Actualizar empresa
+router.put("/:id", async (req, res) => {
+  const { nombre, direccion = null, telefono = null, correo } = req.body;
+  try {
+    const result = await pool.query(
+      "UPDATE empresas SET nombre=$1, direccion=$2, telefono=$3, correo=$4 WHERE id=$5 RETURNING *",
+      [nombre, direccion, telefono, correo, req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `EMPRESAS_ACTUALIZAR: actualizÃ³ empresa ID ${req.params.id}`,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res
+      .status(500)
+      .json({
+        error: "Error al actualizar empresa",
+        glosa: err.message || err.toString(),
+      });
+  }
+});
+
+// Eliminar empresa
+router.delete("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "DELETE FROM empresas WHERE id=$1 RETURNING *",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `EMPRESAS_ELIMINAR: eliminÃ³ empresa ID ${req.params.id}`,
+      ]
+    );
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res
+      .status(500)
+      .json({
+        error: "Error al eliminar empresa",
+        glosa: err.message || err.toString(),
+      });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\empresa_usuarios.js ================
+const express = require("express");
+const { pool } = require("../db");
+const jwt = require("jsonwebtoken");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Crear relaciÃ³n empresa-usuario con rol (crea usuario si no existe)
+router.post("/", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+    let usuarioId;
+    const { usuario_id, rol_id, nombre_usuario, contrasena_hash, correo } =
+      req.body;
+
+    // Si viene usuario_id, usar ese (compatibilidad con formato anterior)
+    // Si vienen datos del usuario, crear el usuario primero
+    if (usuario_id) {
+      usuarioId = usuario_id;
+    } else if (nombre_usuario && contrasena_hash && correo) {
+      // Crear usuario primero
+      const usuarioResult = await pool.query(
+        "INSERT INTO usuarios (nombre_usuario, contrasena_hash, correo) VALUES ($1, $2, $3) RETURNING id, nombre_usuario, correo, created_at",
+        [nombre_usuario, contrasena_hash, correo]
+      );
+      usuarioId = usuarioResult.rows[0].id;
+    } else {
+      return res.status(400).json({
+        error: "Datos invÃ¡lidos",
+        glosa:
+          "Debe proporcionar usuario_id o los datos del usuario (nombre_usuario, contrasena_hash, correo)",
+      });
+    }
+
+    // Validar que venga rol_id
+    if (!rol_id) {
+      return res.status(400).json({
+        error: "Datos invÃ¡lidos",
+        glosa: "El campo rol_id es requerido",
+      });
+    }
+
+    // Crear relaciÃ³n empresa-usuario
+    const result = await pool.query(
+      "INSERT INTO empresa_usuarios (empresa_id, usuario_id, rol_id) VALUES ($1, $2, $3) RETURNING *",
+      [empresaId, usuarioId, rol_id]
+    );
+
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `EMPRESA_USUARIOS_CREAR: vinculÃ³ usuario ${usuarioId} a empresa ${empresaId} con rol ${rol_id}`,
+      ]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al crear vÃ­nculo",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Listar usuarios de la empresa (filtrado por empresa del token)
+router.get("/", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+
+    // Obtener todos los usuarios de la empresa con la estructura solicitada
+    const result = await pool.query(
+      `
+      SELECT 
+        u.id,
+        u.nombre_usuario,
+        u.correo,
+        eu.created_at,
+        eu.rol_id,
+        r.nombre AS rol_nombre
+      FROM empresa_usuarios eu
+      INNER JOIN usuarios u ON u.id = eu.usuario_id
+      LEFT JOIN roles r ON r.id = eu.rol_id
+      WHERE eu.empresa_id = $1
+      ORDER BY eu.created_at DESC
+    `,
+      [empresaId]
+    );
+
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al listar usuarios",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Obtener vÃ­nculo por id
+router.get("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT * FROM empresa_usuarios WHERE id=$1",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener vÃ­nculo",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Actualizar vÃ­nculo
+router.put("/:id", async (req, res) => {
+  const { empresa_id, usuario_id, rol_id } = req.body;
+  try {
+    const result = await pool.query(
+      "UPDATE empresa_usuarios SET empresa_id=$1, usuario_id=$2, rol_id=$3 WHERE id=$4 RETURNING *",
+      [empresa_id, usuario_id, rol_id, req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `EMPRESA_USUARIOS_ACTUALIZAR: actualizÃ³ vÃ­nculo ID ${req.params.id}`,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al actualizar vÃ­nculo",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Eliminar vÃ­nculo
+router.delete("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "DELETE FROM empresa_usuarios WHERE id=$1 RETURNING *",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `EMPRESA_USUARIOS_ELIMINAR: eliminÃ³ vÃ­nculo ID ${req.params.id}`,
+      ]
+    );
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al eliminar vÃ­nculo",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\metricas.js ================
+const express = require("express");
+const jwt = require("jsonwebtoken");
+const { pool } = require("../db");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+// FunciÃ³n helper para simular latencia
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// FunciÃ³n auxiliar para calcular dÃ­as entre dos fechas
+// Retorna la diferencia en dÃ­as (puede ser positiva o negativa)
+function calcularDiasEntreFechas(fecha1, fecha2) {
+  const date1 = new Date(fecha1);
+  const date2 = new Date(fecha2);
+  // Normalizar a medianoche para evitar problemas con horas
+  date1.setHours(0, 0, 0, 0);
+  date2.setHours(0, 0, 0, 0);
+  const diffTime = date2 - date1;
+  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  return diffDays;
+}
+
+// Endpoint de mÃ©tricas
+router.get("/", async (req, res) => {
+  try {
+    // Simular latencia de 4 segundos
+    await delay(4000);
+    const authUser = getUserFromAuthHeader(req);
+
+    // Validar token y empresaId
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    const empresaId = authUser.empresaId;
+    const hoy = new Date();
+    const hoyFormateado = hoy.toISOString().split("T")[0]; // YYYY-MM-DD
+
+    // Fechas para los prÃ³ximos 15 y 30 dÃ­as
+    const fecha15Dias = new Date(hoy);
+    fecha15Dias.setDate(fecha15Dias.getDate() + 15);
+    const fecha15DiasFormateada = fecha15Dias.toISOString().split("T")[0];
+
+    const fecha30Dias = new Date(hoy);
+    fecha30Dias.setDate(fecha30Dias.getDate() + 30);
+    const fecha30DiasFormateada = fecha30Dias.toISOString().split("T")[0];
+
+    // 1. Obtener 10 contratos prÃ³ximos a vencer (fecha_fin >= hoy y <= 30 dÃ­as)
+    const contratosProximosAVencerResult = await pool.query(
+      `SELECT 
+        c.id, 
+        c.fecha_fin,
+        cl.nombre AS cliente
+      FROM contratos c
+      INNER JOIN clientes cl ON cl.id = c.cliente_id
+      WHERE cl.empresa_id = $1 
+        AND c.fecha_fin >= $2 
+        AND c.fecha_fin <= $3
+      ORDER BY c.fecha_fin ASC
+      LIMIT 10`,
+      [empresaId, hoyFormateado, fecha30DiasFormateada]
+    );
+
+    // Formatear contratos prÃ³ximos a vencer con dÃ­as restantes
+    const contratosProximosAVencer = contratosProximosAVencerResult.rows.map(
+      (contrato) => {
+        const diasRestantes = calcularDiasEntreFechas(
+          hoyFormateado,
+          contrato.fecha_fin
+        );
+        return {
+          id: contrato.id,
+          cliente: contrato.cliente,
+          fechaVencimiento: contrato.fecha_fin,
+          diasRestantes: diasRestantes,
+        };
+      }
+    );
+
+    // 2. Obtener 10 contratos ya vencidos (fecha_fin < hoy)
+    const contratosVencidosResult = await pool.query(
+      `SELECT 
+        c.id, 
+        c.fecha_fin,
+        cl.nombre AS cliente
+      FROM contratos c
+      INNER JOIN clientes cl ON cl.id = c.cliente_id
+      WHERE cl.empresa_id = $1 
+        AND c.fecha_fin < $2
+      ORDER BY c.fecha_fin DESC
+      LIMIT 10`,
+      [empresaId, hoyFormateado]
+    );
+
+    // Formatear contratos vencidos con dÃ­as vencidos
+    const contratosVencidos = contratosVencidosResult.rows.map((contrato) => {
+      const diasVencidos = Math.abs(
+        calcularDiasEntreFechas(contrato.fecha_fin, hoyFormateado)
+      );
+      return {
+        id: contrato.id,
+        cliente: contrato.cliente,
+        fechaVencimiento: contrato.fecha_fin,
+        diasVencidos: diasVencidos,
+      };
+    });
+
+    // 3. MÃ©tricas por empresa
+
+    // Total de usuarios asociados a la empresa
+    const totalUsuariosResult = await pool.query(
+      "SELECT COUNT(*) as total FROM empresa_usuarios WHERE empresa_id = $1",
+      [empresaId]
+    );
+    const totalUsuarios = parseInt(totalUsuariosResult.rows[0].total);
+
+    // Total de clientes de la empresa
+    const totalClientesResult = await pool.query(
+      "SELECT COUNT(*) as total FROM clientes WHERE empresa_id = $1",
+      [empresaId]
+    );
+    const totalClientes = parseInt(totalClientesResult.rows[0].total);
+
+    // Contratos que vencen en los prÃ³ximos 15 dÃ­as
+    const contratos15DiasResult = await pool.query(
+      `SELECT COUNT(*) as total 
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3`,
+      [empresaId, hoyFormateado, fecha15DiasFormateada]
+    );
+    const contratos15Dias = parseInt(contratos15DiasResult.rows[0].total);
+
+    // Contratos que vencen en los prÃ³ximos 30 dÃ­as
+    const contratos30DiasResult = await pool.query(
+      `SELECT COUNT(*) as total 
+       FROM contratos c
+       INNER JOIN clientes cl ON cl.id = c.cliente_id
+       WHERE cl.empresa_id = $1 
+         AND c.fecha_fin >= $2 
+         AND c.fecha_fin <= $3`,
+      [empresaId, hoyFormateado, fecha30DiasFormateada]
+    );
+    const contratos30Dias = parseInt(contratos30DiasResult.rows[0].total);
+
+    // Respuesta final
+    res.json({
+      contratosProximosAVencer,
+      contratosVencidos,
+      metricas: {
+        totalUsuarios,
+        totalClientes,
+        contratos15Dias,
+        contratos30Dias,
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener mÃ©tricas",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+module.exports = router;
+
+================ \src\routes\roles.js ================
+const express = require('express');
+const { pool } = require('../db');
+const jwt = require('jsonwebtoken');
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || 'inseguro';
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  try {
+    const token = auth.substring(7);
+    return jwt.verify(token, JWT_SECRET);
+  } catch {
+    return null;
+  }
+}
+
+// Crear rol
+router.post('/', async (req, res) => {
+  const { nombre } = req.body;
+  try {
+    const result = await pool.query('INSERT INTO roles (nombre) VALUES ($1) RETURNING *', [nombre]);
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query('INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)', [
+      authUser?.nombreUsuario || null,
+      `ROLES_CREAR: creÃ³ rol ${nombre}`,
+    ]);
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al crear rol', glosa: err.message || err.toString() });
+  }
+});
+
+// Listar roles
+router.get('/', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM roles ORDER BY id DESC');
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al listar roles', glosa: err.message || err.toString() });
+  }
+});
+
+// Obtener rol por id
+router.get('/:id', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM roles WHERE id=$1', [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'No encontrado' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al obtener rol', glosa: err.message || err.toString() });
+  }
+});
+
+// Actualizar rol
+router.put('/:id', async (req, res) => {
+  const { nombre } = req.body;
+  try {
+    const result = await pool.query('UPDATE roles SET nombre=$1 WHERE id=$2 RETURNING *', [nombre, req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'No encontrado' });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query('INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)', [
+      authUser?.nombreUsuario || null,
+      `ROLES_ACTUALIZAR: actualizÃ³ rol ID ${req.params.id}`,
+    ]);
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al actualizar rol', glosa: err.message || err.toString() });
+  }
+});
+
+// Eliminar rol
+router.delete('/:id', async (req, res) => {
+  try {
+    const result = await pool.query('DELETE FROM roles WHERE id=$1 RETURNING *', [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'No encontrado' });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query('INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)', [
+      authUser?.nombreUsuario || null,
+      `ROLES_ELIMINAR: eliminÃ³ rol ID ${req.params.id}`,
+    ]);
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error al eliminar rol', glosa: err.message || err.toString() });
+  }
+});
+
+module.exports = router;
+
+
+
+================ \src\routes\users.js ================
+const express = require("express");
+const { pool } = require("../db");
+const jwt = require("jsonwebtoken");
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || "inseguro";
+
+function getUserFromAuthHeader(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  try {
+    const token = auth.substring(7);
+    const decoded = jwt.verify(token, JWT_SECRET);
+    return decoded;
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+}
+
+// Crear usuario
+router.post("/", async (req, res) => {
+  const { nombre_usuario, contrasena_hash, correo } = req.body;
+  try {
+    const result = await pool.query(
+      "INSERT INTO usuarios (nombre_usuario, contrasena_hash, correo) VALUES ($1, $2, $3) RETURNING id, nombre_usuario, correo, created_at",
+      [nombre_usuario, contrasena_hash, correo]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al crear usuario",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Listar usuarios filtrados por empresa del token
+router.get("/", async (req, res) => {
+  try {
+    const authUser = getUserFromAuthHeader(req);
+    console.log("authUser", authUser);
+    /* console.log("authUser.empresaId", authUser.empresaId); */
+    // Si no hay token o no hay empresaId, retornar error
+    if (!authUser || !authUser.empresaId) {
+      return res.status(401).json({
+        error: "No autorizado",
+        glosa: "Token invÃ¡lido o sin empresa asociada",
+      });
+    }
+
+    // Filtrar usuarios que pertenecen a la empresa del token
+    const result = await pool.query(
+      `SELECT DISTINCT u.id, u.nombre_usuario, u.correo, u.created_at 
+       FROM usuarios u
+       INNER JOIN empresa_usuarios eu ON eu.usuario_id = u.id
+       WHERE eu.empresa_id = $1
+       ORDER BY u.id DESC`,
+      [authUser.empresaId]
+    );
+
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al listar usuarios",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Obtener usuario por id
+router.get("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT id, nombre_usuario, correo, created_at FROM usuarios WHERE id = $1",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al obtener usuario",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Actualizar usuario
+router.put("/:id", async (req, res) => {
+  const { nombre_usuario, contrasena_hash, correo } = req.body;
+  try {
+    const result = await pool.query(
+      "UPDATE usuarios SET nombre_usuario=$1, contrasena_hash=$2, correo=$3 WHERE id=$4 RETURNING id, nombre_usuario, correo, created_at",
+      [nombre_usuario, contrasena_hash, correo, req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `USUARIOS_ACTUALIZAR: actualizÃ³ usuario ID ${req.params.id}`,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al actualizar usuario",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+// Eliminar usuario
+router.delete("/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "DELETE FROM usuarios WHERE id=$1 RETURNING *",
+      [req.params.id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No encontrado" });
+
+    const authUser = getUserFromAuthHeader(req);
+    await pool.query(
+      "INSERT INTO auditoria (usuario_id, accion) VALUES ($1, $2)",
+      [
+        authUser?.nombreUsuario || null,
+        `USUARIOS_ELIMINAR: eliminÃ³ usuario ID ${req.params.id}`,
+      ]
+    );
+
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      error: "Error al eliminar usuario",
+      glosa: err.message || err.toString(),
+    });
+  }
+});
+
+module.exports = router;
